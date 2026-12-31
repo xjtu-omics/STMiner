@@ -58,6 +58,20 @@ def _normalize_gene_list(gene_list: Iterable[str], name: str = "gene_list") -> L
         raise ValueError(f"{name} must be a sequence of gene names.") from exc
 
 
+def _cap_by_percentile(
+    data: np.ndarray, vmax: float, *, require_positive: bool = False
+) -> np.ndarray:
+    if vmax >= 100.0:
+        return data
+    cap = np.percentile(data, vmax)
+    if require_positive and cap <= 0:
+        return data
+    if np.issubdtype(data.dtype, np.floating):
+        data[data > cap] = cap
+        return data
+    return np.minimum(data, cap)
+
+
 def scale_array(exp_matrix: np.ndarray, total_count: np.ndarray) -> np.ndarray:
     total_sum = np.sum(exp_matrix)
     if total_sum == 0:
@@ -327,13 +341,7 @@ class SPFinder:
             except AttributeError:
                 data = np.array(gene_adata.X).flatten()
             try:
-                if vmax < 100.0:
-                    cap = np.percentile(data, vmax)
-                    if cap > 0:
-                        if np.issubdtype(data.dtype, np.floating):
-                            data[data > cap] = cap
-                        else:
-                            data = np.minimum(data, cap)
+                data = _cap_by_percentile(data, vmax, require_positive=True)
                 gene_csr = csr_matrix((data, (row_indices, column_indices)))
                 self.csr_dict[gene] = gene_csr
             except Exception:
@@ -371,12 +379,7 @@ class SPFinder:
             self.get_genes_csr_array(min_cells=50, vmax=vmax, normalize=True)
         # Process data and create global sparse matrix
         data = np.array(self.adata.X.sum(axis=1)).flatten()
-        if vmax < 100.0:
-            cap = np.percentile(data, vmax)
-            if np.issubdtype(data.dtype, np.floating):
-                data[data > cap] = cap
-            else:
-                data = np.minimum(data, cap)
+        data = _cap_by_percentile(data, vmax)
         row_indices = np.array(self.adata.obs["x"].values).flatten()
         column_indices = np.array(self.adata.obs["y"].values).flatten()
         global_matrix = csr_matrix((data, (row_indices, column_indices)))
