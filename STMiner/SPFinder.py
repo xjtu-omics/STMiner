@@ -1,5 +1,6 @@
 import logging
 import multiprocessing
+from collections.abc import Iterable
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -15,7 +16,7 @@ from STMiner.Algorithm.AlgUtils import get_exp_array
 from STMiner.Algorithm.distance import calculate_ot_distance, compare_gmm_distance
 from STMiner.Algorithm.distribution import get_gmm, array_to_list
 from STMiner.Algorithm.distribution import view_gmm, fit_gmms, get_gmm_from_image
-from STMiner.IO.IOUtil import merge_bin_coordinate
+from STMiner.IO.IOUtil import merge_bin_coordinate, require_positive_int
 from STMiner.Plot import Plot
 from STMiner.services import (
     build_distance_array_for_spfinder,
@@ -26,6 +27,35 @@ from STMiner.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MP_GLOBAL_MATRIX: Optional[csr_matrix] = None
+
+
+def _init_ot_worker(global_matrix: csr_matrix) -> None:
+    global _MP_GLOBAL_MATRIX
+    _MP_GLOBAL_MATRIX = global_matrix
+
+
+def _ot_distance_worker(item: Tuple[str, csr_matrix]) -> Tuple[str, Optional[float]]:
+    key, gene_matrix = item
+    try:
+        return key, calculate_ot_distance(_MP_GLOBAL_MATRIX, gene_matrix)
+    except Exception:
+        logger.error(
+            "Failed to compute OT distance for gene %s.",
+            key,
+            exc_info=True,
+        )
+        return key, None
+
+
+def _normalize_gene_list(gene_list: Iterable[str], name: str = "gene_list") -> List[str]:
+    if isinstance(gene_list, (str, bytes)):
+        raise ValueError(f"{name} must be a sequence of gene names, not a string.")
+    try:
+        return list(gene_list)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a sequence of gene names.") from exc
 
 
 def scale_array(exp_matrix: np.ndarray, total_count: np.ndarray) -> np.ndarray:
@@ -103,22 +133,31 @@ class SPFinder:
             adata (AnnData): The annotated data matrix to be set for the instance.
         """
         self._invalidate_data_results()
-        self.adata = adata
-        has_obs_coordinates = "x" in self.adata.obs and "y" in self.adata.obs
+        self.adata = None
+        has_obs_coordinates = "x" in adata.obs and "y" in adata.obs
         if has_obs_coordinates:
-            if "spatial" not in self.adata.obsm:
-                self.adata.obsm["spatial"] = self.adata.obs[["x", "y"]].to_numpy()
-        elif "spatial" in self.adata.obsm:
-            position = self.adata.obsm["spatial"]
-            if len(position.shape) != 2 or position.shape[1] < 2:
+            if "spatial" not in adata.obsm:
+                adata.obsm["spatial"] = adata.obs[["x", "y"]].to_numpy()
+        elif "spatial" in adata.obsm:
+            position = np.asarray(adata.obsm["spatial"])
+            if position.ndim != 2 or position.shape[1] < 2:
                 raise ValueError('adata.obsm["spatial"] must be a 2D array with at least two columns.')
-            x_min = position[:, 0].min()
-            y_min = position[:, 1].min()
-            self.adata.obs["x"] = merge_bin_coordinate(position[:, 0], x_min, bin_size=1)
-            self.adata.obs["y"] = merge_bin_coordinate(position[:, 1], y_min, bin_size=1)
+            if position.shape[0] > 0:
+                x_min = position[:, 0].min()
+                y_min = position[:, 1].min()
+                adata.obs["x"] = merge_bin_coordinate(position[:, 0], x_min, bin_size=1)
+                adata.obs["y"] = merge_bin_coordinate(position[:, 1], y_min, bin_size=1)
+            else:
+                adata.obs["x"] = np.array([], dtype=int)
+                adata.obs["y"] = np.array([], dtype=int)
         else:
             raise ValueError('AnnData must contain either obs["x"] and obs["y"] or obsm["spatial"].')
-        self._scope = (0, max(self.adata.obs["y"].max(), self.adata.obs["x"].max()))
+        self.adata = adata
+        self._scope = (
+            (0, max(self.adata.obs["y"].max(), self.adata.obs["x"].max()))
+            if self.adata.n_obs > 0
+            else None
+        )
 
     def read_h5ad(self, file: str, amplification: int = 1, bin_size: int = 1, merge_bin: bool = False) -> None:
         """
@@ -164,6 +203,9 @@ class SPFinder:
             - Assumes `self.adata.obs` is a pandas DataFrame with 'x' and 'y' columns.
             - The `merge_bin_coordinate` function should accept a coordinate array, a minimum value, and a bin size.
         """
+        if self.adata is None or self.adata.n_obs == 0:
+            raise ValueError("Please load non-empty ST data first.")
+        bin_width = require_positive_int(bin_width, "bin_width")
         self._invalidate_data_results()
         self.adata.obs["x"] = merge_bin_coordinate(
             self.adata.obs["x"], self.adata.obs["x"].min(), bin_size=bin_width
@@ -174,6 +216,8 @@ class SPFinder:
         self._scope = (0, max(self.adata.obs["y"].max(), self.adata.obs["x"].max()))
 
     def load_marked_image(self, file: str, n_components: int = 10) -> None:
+        if self.adata is None:
+            raise ValueError("Please load ST data first.")
         self.image_gmm = get_gmm_from_image(file, self.adata, n_components=n_components)
 
     # def compare_image_to_genes(self):
@@ -193,8 +237,12 @@ class SPFinder:
             gene_name (str): The name of the gene whose GMM will be compared to others.
 
         Returns:
-            dict: A dictionary containing the distances between the specified gene's GMM and the GMMs of all genes in the patterns.
+            pd.DataFrame: A DataFrame containing the sorted distances between the specified gene's GMM and all genes in the patterns.
         """
+        if not self.patterns:
+            raise ValueError("Gene GMM patterns are missing. Run fit_pattern() first.")
+        if gene_name not in self.patterns:
+            raise KeyError(f"Gene {gene_name!r} is not in fitted patterns.")
         gene_gmm = self.patterns[gene_name]
         return compare_gmm_distance(gene_gmm, self.patterns)
 
@@ -234,21 +282,39 @@ class SPFinder:
             None
         """
 
+        if self.adata is None:
+            raise ValueError("Please load ST data first.")
+        if gene_list is not None:
+            requested_genes = _normalize_gene_list(gene_list)
+        else:
+            requested_genes = None
+
         error_gene_list = []
         self.preprocess(
-            normalize, exclude_highly_expressed, log1p, min_cells, min_genes
+            normalize,
+            exclude_highly_expressed,
+            log1p,
+            min_cells,
+            min_genes,
+            n_top_genes=0,
         )
-        if gene_list is not None:
-            arr_list = gene_list
+        var_names_set = set(self.adata.var.index)
+        if requested_genes is not None:
+            arr_list = []
+            for gene in requested_genes:
+                if gene in var_names_set:
+                    arr_list.append(gene)
+                else:
+                    logger.warning(
+                        "Gene [%s] is not in filtered adata.var_names, skip.", gene
+                    )
         else:
             arr_list = list(self.adata.var.index)
         for gene in tqdm(arr_list, desc="Parsing distance array..."):
             gene_adata = self.adata[:, gene]
             # Sometimes more than 1 genes has same name.
             if gene_adata.var.shape[0] != 1:
-                if gene in error_gene_list:
-                    pass
-                else:
+                if gene not in error_gene_list:
                     error_gene_list.append(gene)
                     logger.warning(
                         "Gene [%s] has more than one index, skip.", gene
@@ -258,11 +324,16 @@ class SPFinder:
             column_indices = np.array(gene_adata.obs["y"].values).flatten()
             try:
                 data = np.array(gene_adata.X.todense()).flatten()
-            except AttributeError as e:
+            except AttributeError:
                 data = np.array(gene_adata.X).flatten()
             try:
-                if np.percentile(data, vmax) > 0:
-                    data[data > np.percentile(data, vmax)] = np.percentile(data, vmax)
+                if vmax < 100.0:
+                    cap = np.percentile(data, vmax)
+                    if cap > 0:
+                        if np.issubdtype(data.dtype, np.floating):
+                            data[data > cap] = cap
+                        else:
+                            data = np.minimum(data, cap)
                 gene_csr = csr_matrix((data, (row_indices, column_indices)))
                 self.csr_dict[gene] = gene_csr
             except Exception:
@@ -294,17 +365,23 @@ class SPFinder:
             - Handles exceptions during OT distance calculation and prints the gene key and error.
             - The results are stored in the `self.global_distance` attribute as a pandas DataFrame with columns: "Gene": Gene names. | "Distance": OT distance to the global matrix. | "z-score": Z-score of the log-transformed distances.
         """
-
+        if self.adata is None:
+            raise ValueError("Please load ST data first.")
         if len(self.csr_dict) == 0:
             self.get_genes_csr_array(min_cells=50, vmax=vmax, normalize=True)
         # Process data and create global sparse matrix
         data = np.array(self.adata.X.sum(axis=1)).flatten()
-        data[data > np.percentile(data, vmax)] = np.percentile(data, vmax)
+        if vmax < 100.0:
+            cap = np.percentile(data, vmax)
+            if np.issubdtype(data.dtype, np.floating):
+                data[data > cap] = cap
+            else:
+                data = np.minimum(data, cap)
         row_indices = np.array(self.adata.obs["x"].values).flatten()
         column_indices = np.array(self.adata.obs["y"].values).flatten()
         global_matrix = csr_matrix((data, (row_indices, column_indices)))
         # Compare ot distance
-        if (not isinstance(thread, int)) or (thread <= 1):
+        if isinstance(thread, bool) or (not isinstance(thread, int)) or (thread <= 1):
             distance_dict = {}
             for key in tqdm(
                 list(self.csr_dict.keys()), desc="Computing ot distances..."
@@ -319,33 +396,28 @@ class SPFinder:
                         key,
                         exc_info=True,
                     )
-            self.global_distance = pd.DataFrame(
-                list(distance_dict.items()), columns=["Gene", "Distance"]
-            ).sort_values(by="Distance", ascending=False)
-            # Calculating the z-score for the log-transformed values of the
-            # 'Distance' column in the 'global_distance' DataFrame using the zscore function from the
-            # scipy.stats library.
-            self.global_distance["z-score"] = zscore(
-                np.log1p(self.global_distance["Distance"])
-            )
         else:
             logger.info("Using multiprocessing, thread is %s.", thread)
-            with multiprocessing.Pool(processes=thread) as pool:
-                results = pool.starmap(
-                    self._mpl_worker,
-                    [
-                        (global_matrix, key, self.csr_dict)
-                        for key in self.csr_dict.keys()
-                    ],
-                )
+            with multiprocessing.Pool(
+                processes=thread,
+                initializer=_init_ot_worker,
+                initargs=(global_matrix,),
+            ) as pool:
+                results = pool.map(_ot_distance_worker, list(self.csr_dict.items()))
+            distance_dict = {key: dist for key, dist in results if dist is not None}
 
-            normal_dict = dict(results)
+        if not distance_dict:
             self.global_distance = pd.DataFrame(
-                list(normal_dict.items()), columns=["Gene", "Distance"]
-            ).sort_values(by="Distance", ascending=False)
-            self.global_distance["z-score"] = zscore(
-                np.log1p(self.global_distance["Distance"])
+                columns=["Gene", "Distance", "z-score"]
             )
+            return
+
+        self.global_distance = pd.DataFrame(
+            list(distance_dict.items()), columns=["Gene", "Distance"]
+        ).sort_values(by="Distance", ascending=False)
+        self.global_distance["z-score"] = zscore(
+            np.log1p(self.global_distance["Distance"])
+        )
 
     def _mpl_worker(
         self,
@@ -393,17 +465,35 @@ class SPFinder:
         Notes:
             The fitted patterns are stored in the `self.patterns` attribute.
         """
+        if self.adata is None:
+            raise ValueError("Please load ST data first.")
+        requested_genes = None
+        if gene_list is not None:
+            requested_genes = _normalize_gene_list(gene_list)
+            if not requested_genes:
+                raise ValueError("gene_list must contain at least one gene.")
 
+        hvg_top_genes = 0 if requested_genes is not None else n_top_genes
         self.preprocess(
             normalize=normalize,
             exclude_highly_expressed=exclude_highly_expressed,
             log1p=log1p,
             min_cells=min_cells,
             min_genes=1,
-            n_top_genes=n_top_genes,
+            n_top_genes=hvg_top_genes,
         )
-        if gene_list is not None and isinstance(gene_list, list) and len(gene_list) > 0:
-            gene_to_fit = gene_list
+        if requested_genes is not None:
+            var_names_set = set(self.adata.var.index)
+            gene_to_fit = []
+            for gene in requested_genes:
+                if gene in var_names_set:
+                    gene_to_fit.append(gene)
+                else:
+                    logger.warning(
+                        "Gene [%s] is not in filtered adata.var_names, skip.", gene
+                    )
+            if not gene_to_fit:
+                raise ValueError("None of the provided genes exist in adata.var_names.")
         else:
             if n_top_genes > 0:
                 gene_to_fit = self._highly_variable_genes
@@ -432,13 +522,18 @@ class SPFinder:
         self._invalidate_data_results()
         sc.pp.filter_genes(self.adata, min_cells=min_cells)
         sc.pp.filter_cells(self.adata, min_genes=min_genes)
-        self._scope = (0, max(self.adata.obs["y"].max(), self.adata.obs["x"].max()))
-        sc.pp.highly_variable_genes(
-            self.adata, flavor="seurat_v3", n_top_genes=n_top_genes
+        self._scope = (
+            (0, max(self.adata.obs["y"].max(), self.adata.obs["x"].max()))
+            if self.adata.n_obs > 0
+            else None
         )
-        self._highly_variable_genes = list(
-            self.adata.var[self.adata.var["highly_variable"]].index
-        )
+        if n_top_genes is not None and n_top_genes > 0:
+            sc.pp.highly_variable_genes(
+                self.adata, flavor="seurat_v3", n_top_genes=n_top_genes
+            )
+            self._highly_variable_genes = list(
+                self.adata.var[self.adata.var["highly_variable"]].index
+            )
         if normalize:
             sc.pp.normalize_total(
                 self.adata, exclude_highly_expressed=exclude_highly_expressed
@@ -491,27 +586,26 @@ class SPFinder:
         return score_pathways(self, enrichment, **kwargs)
 
     def get_pattern_array(self, vote_rate: float = 0.0, mode: str = "vote") -> None:
-        self._invalidate_pattern_arrays()
-        if mode == "vote":
-            matrices = {}
-            binary_matrices = {}
-            label_list = set(self.genes_labels["labels"])
-            for label in label_list:
-                gene_list = list(
-                    self.genes_labels[self.genes_labels["labels"] == label]["gene_id"]
-                )
-                binary_arr, total_count = self._genes_to_pattern(gene_list, vote_rate)
-                matrices[label] = total_count
-                binary_matrices[label] = binary_arr
-            # Publish only a complete pair of representations.
-            self.patterns_matrix_dict = matrices
-            self.patterns_binary_matrix_dict = binary_matrices
-        elif mode == "test":
-            p_value_threshold = 0.05
-            # TODO: rewrite test mode, improve run time.
-            pass
-        else:
+        if mode == "test":
+            raise NotImplementedError("mode='test' is not yet implemented; use mode='vote'.")
+        if mode != "vote":
             raise ValueError("mode should be vote or test")
+        if self.genes_labels is None or self.genes_labels.empty:
+            raise ValueError("Gene clusters are missing. Run cluster_gene() first.")
+        self._invalidate_pattern_arrays()
+        matrices = {}
+        binary_matrices = {}
+        label_list = set(self.genes_labels["labels"])
+        for label in label_list:
+            gene_list = list(
+                self.genes_labels[self.genes_labels["labels"] == label]["gene_id"]
+            )
+            binary_arr, total_count = self._genes_to_pattern(gene_list, vote_rate)
+            matrices[label] = total_count
+            binary_matrices[label] = binary_arr
+        # Publish only a complete pair of representations.
+        self.patterns_matrix_dict = matrices
+        self.patterns_binary_matrix_dict = binary_matrices
 
     @staticmethod
     def _accumulate_gene_pattern(
@@ -667,13 +761,16 @@ class SPFinder:
         """
         if mode == "vote":
             _, total_count = self._genes_to_pattern(gene_list, vote_rate)
-            _gmm = mixture.GaussianMixture(n_components=n_components)
-            _gmm.fit(array_to_list(np.round(total_count).astype(np.int32)))
+            points = array_to_list(np.round(total_count).astype(np.int32))
+            if points.shape[0] == 0 or len(np.unique(points, axis=0)) < n_components:
+                raise ValueError(
+                    f"Not enough unique expressed coordinates to fit a GMM with n_components={n_components}."
+                )
+            _gmm = mixture.GaussianMixture(n_components=n_components, reg_covar=1e-3)
+            _gmm.fit(points)
             self.custom_pattern = _gmm
         elif mode == "test":
-            p_value_threshold = 0.05
-            # TODO: rewrite test mode, improve run time.
-            pass
+            raise NotImplementedError("mode='test' is not yet implemented; use mode='vote'.")
         else:
             raise ValueError("mode should be vote or test")
 
@@ -704,32 +801,44 @@ class SPFinder:
             None
         """
 
+        if not self.patterns:
+            raise ValueError("Gene GMM patterns are missing. Run fit_pattern() first.")
+        if gene_name not in self.patterns:
+            raise KeyError(f"Gene {gene_name!r} is not in fitted patterns.")
         gmm = self.patterns[gene_name]
         view_gmm(gmm, scope=self._scope, cmap=cmap)
 
-    def get_all_labels(self) -> None:
+    def get_all_labels(self, n_comp: Optional[int] = None) -> None:
+        if not self.patterns_binary_matrix_dict:
+            raise ValueError(
+                "Pattern matrices are missing. Run get_pattern_array() first."
+            )
+        if not self.patterns:
+            raise ValueError(
+                "Gene GMM patterns are missing. Run fit_pattern() first."
+            )
+        if n_comp is None:
+            sample_gmm = next(iter(self.patterns.values()))
+            n_comp = int(sample_gmm.weights_.size)
         df_list = []
-        for i in self.patterns_binary_matrix_dict:
-            gmm = get_gmm(self.patterns_binary_matrix_dict[i], n_comp=20)
+        for label, binary_matrix in self.patterns_binary_matrix_dict.items():
+            gmm = get_gmm(binary_matrix, n_comp=n_comp)
             df = compare_gmm_distance(gmm, self.patterns)
-            df.rename(columns={0: i}, inplace=True)
+            df.rename(columns={0: label}, inplace=True)
             df_list.append(df)
         total = pd.concat(df_list, axis=1)
-        label = total.idxmin(axis=1)
-        all_labels = pd.DataFrame(label, columns=["label"])
-        all_labels["value"] = [
-            total.iloc[i, col_index]
-            for i, col_index in enumerate(all_labels["label"].to_list())
-        ]
+        all_labels = pd.DataFrame(
+            {"label": total.idxmin(axis=1), "value": total.min(axis=1)}
+        )
         self.all_labels = all_labels
 
     def get_pattern_of_given_genes(self, gene_list: List[str], n_comp: int = 20) -> None:
         """
-        Extract spatial expression patterns for a user-provided gene list.
+        Extract a combined spatial expression pattern for a user-provided gene list.
 
         Args:
             gene_list (list): Gene names to extract patterns for.
-            n_comp (int, optional): Number of GMM components used to fit each gene pattern.
+            n_comp (int, optional): Number of GMM components used to fit the combined gene pattern.
                 Defaults to 20.
 
         Returns:
@@ -743,12 +852,13 @@ class SPFinder:
         if self.adata is None:
             raise ValueError("Please load ST data first.")
 
-        if not gene_list:
+        genes_seq = _normalize_gene_list(gene_list)
+        if not genes_seq:
             raise ValueError("gene_list must contain at least one gene.")
 
         # Keep only genes that exist in the loaded AnnData object.
         var_index = set(self.adata.var.index)
-        _genes = [gene for gene in gene_list if gene in var_index]
+        _genes = [gene for gene in genes_seq if gene in var_index]
         if not _genes:
             raise ValueError("None of the provided genes exist in adata.var_names.")
 
