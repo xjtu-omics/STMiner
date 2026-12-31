@@ -212,3 +212,78 @@ def test_get_pattern_of_given_genes_rejects_string_input():
     sp = SPFinder(_make_grid_adata(n_genes=3))
     with pytest.raises(ValueError, match="sequence"):
         sp.get_pattern_of_given_genes("g0")
+
+
+# --- 6. np.percentile single computation & non-truncating integer capping ---
+
+
+def test_get_genes_csr_array_computes_percentile_once_and_preserves_fractional_cap(
+    monkeypatch,
+):
+    # Integer expression matrix where 75th percentile is fractional:
+    # [1, 2, 3, 10] -> np.percentile(..., 75) == 4.75
+    X = csr_matrix(np.array([[1, 2], [2, 4], [3, 6], [10, 20]], dtype=np.int32))
+    adata = ad.AnnData(
+        X=X,
+        obs=pd.DataFrame({"x": [0, 0, 1, 1], "y": [0, 1, 0, 1]}, index=["s0", "s1", "s2", "s3"]),
+        var=pd.DataFrame(index=["g0", "g1"]),
+    )
+    sp = SPFinder(adata)
+
+    call_count = 0
+    real_percentile = np.percentile
+
+    def counting_percentile(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return real_percentile(*args, **kwargs)
+
+    monkeypatch.setattr(spfinder_module.np, "percentile", counting_percentile)
+
+    sp.get_genes_csr_array(min_cells=1, normalize=False, vmax=75.0)
+    # Exactly once per gene (2 genes), not 3x per gene
+    assert call_count == 2
+    assert sp.csr_dict["g0"][1, 1] == pytest.approx(4.75)
+    assert sp.csr_dict["g1"][1, 1] == pytest.approx(9.5)
+
+    # vmax=100.0 skips percentile entirely
+    call_count = 0
+    sp.get_genes_csr_array(min_cells=1, normalize=False, vmax=100.0)
+    assert call_count == 0
+    assert sp.csr_dict["g0"][1, 1] == 10
+
+
+def test_spatial_hvg_computes_percentile_once_and_preserves_fractional_global_cap(
+    monkeypatch,
+):
+    # Row sums are [1, 2, 3, 10] -> 75th percentile is 4.75
+    X = csr_matrix(np.array([[1], [2], [3], [10]], dtype=np.int32))
+    adata = ad.AnnData(
+        X=X,
+        obs=pd.DataFrame({"x": [0, 0, 1, 1], "y": [0, 1, 0, 1]}, index=["s0", "s1", "s2", "s3"]),
+        var=pd.DataFrame(index=["g0"]),
+    )
+    sp = SPFinder(adata)
+    sp.get_genes_csr_array(min_cells=1, normalize=False, vmax=100.0)
+
+    call_count = 0
+    real_percentile = np.percentile
+
+    def counting_percentile(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return real_percentile(*args, **kwargs)
+
+    seen_global = []
+
+    def fake_ot(global_mat, gene_mat):
+        seen_global.append(global_mat.copy())
+        return 1.0
+
+    monkeypatch.setattr(spfinder_module.np, "percentile", counting_percentile)
+    monkeypatch.setattr(spfinder_module, "calculate_ot_distance", fake_ot)
+
+    sp.spatial_high_variable_genes(vmax=75.0, thread=1)
+    assert call_count == 1
+    assert len(seen_global) == 1
+    assert seen_global[0][1, 1] == pytest.approx(4.75)
