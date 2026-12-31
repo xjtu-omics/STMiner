@@ -1,13 +1,12 @@
 import logging
 import multiprocessing
-from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import scanpy as sc
 from anndata import AnnData
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, issparse
 from scipy.stats import zscore
 from sklearn import mixture
 from tqdm import tqdm
@@ -514,38 +513,132 @@ class SPFinder:
         else:
             raise ValueError("mode should be vote or test")
 
+    @staticmethod
+    def _accumulate_gene_pattern(
+        rows: np.ndarray,
+        vals: np.ndarray,
+        flat_idx: np.ndarray,
+        has_duplicate_coords: bool,
+        exp_flat: Optional[np.ndarray],
+        total_count_flat: np.ndarray,
+        vote_count_flat: np.ndarray,
+    ) -> None:
+        nz = vals != 0
+        if not nz.any():
+            return
+        pos = flat_idx[rows[nz]]
+        v = vals[nz]
+        if has_duplicate_coords:
+            np.add.at(exp_flat, pos, v)
+            touched = np.unique(pos)
+            v = exp_flat[touched]
+            exp_flat[touched] = 0
+            nz_after = v != 0
+            if not nz_after.any():
+                return
+            pos = touched[nz_after]
+            v = v[nz_after]
+        total_sum = int(v.sum(dtype=np.int64))
+        vote_count_flat[pos] += 1
+        if total_sum != 0:
+            total_count_flat[pos] += v * (100.0 / total_sum)
+
     def _genes_to_pattern(self, gene_list: List[str], vote_rate: float) -> Tuple[np.ndarray, np.ndarray]:
         if not gene_list:
             raise ValueError("gene_list must contain at least one valid gene.")
+        if self.adata is None or self.adata.n_obs == 0:
+            raise ValueError("A non-empty AnnData must be loaded first.")
 
-        # Initialize matrices
-        exp_shape = get_exp_array(self.adata, gene_list[0]).shape
-        total_coo_list = []
-        total_count = np.zeros(exp_shape)
-        vote_array = np.zeros(exp_shape)
+        var_names = self.adata.var_names
+        if var_names.is_unique:
+            col_indices = var_names.get_indexer(gene_list)
+            missing = [gene for gene, idx in zip(gene_list, col_indices) if idx < 0]
+        else:
+            first_index: Dict[str, int] = {}
+            for idx, name in enumerate(var_names):
+                if name not in first_index:
+                    first_index[name] = idx
+            missing = [gene for gene in gene_list if gene not in first_index]
+            col_indices = np.array(
+                [first_index[gene] for gene in gene_list if gene in first_index],
+                dtype=np.intp,
+            )
+        if missing:
+            raise ValueError(
+                f"Genes not found in adata.var_names: {missing[:5]}."
+            )
 
-        # Efficiently accumulate coordinates and counts
-        for gene in tqdm(gene_list, desc="Accumulating gene expression..."):
-            exp_matrix = get_exp_array(self.adata, gene)
-            # Directly collect non-zero coordinates in a more efficient manner
-            non_zero_coords = np.nonzero(exp_matrix)
-            total_coo_list.extend(zip(*non_zero_coords))
+        x = np.asarray(self.adata.obs["x"], dtype=np.intp)
+        y = np.asarray(self.adata.obs["y"], dtype=np.intp)
+        nx = int(x.max()) + 1
+        ny = int(y.max()) + 1
+        exp_shape = (nx, ny)
+        flat_idx = x * ny + y
 
-            # Scale and accumulate the exp_matrix
-            total_count += scale_array(exp_matrix, total_count)
+        total_count_flat = np.zeros(nx * ny, dtype=np.float64)
+        vote_count_flat = np.zeros(nx * ny, dtype=np.int32)
 
-        # Count occurrences of each coordinate
-        count_dict = Counter(total_coo_list)
+        # Detect whether multiple spots share the same (x, y) grid cell
+        vote_count_flat[flat_idx] = 1
+        has_duplicate_coords = int(vote_count_flat.sum()) < len(flat_idx)
+        vote_count_flat[flat_idx] = 0
 
-        # Vote-based update
-        for ele, count in count_dict.items():
-            if count / len(gene_list) >= vote_rate:
-                vote_array[ele] = 1
+        exp_flat = (
+            np.zeros(nx * ny, dtype=np.int16) if has_duplicate_coords else None
+        )
 
-        # Apply vote mask to the total count
-        total_count *= vote_array
+        matrix = self.adata.X
+        if issparse(matrix):
+            chunk_size = 512
+            pbar = tqdm(
+                total=len(col_indices), desc="Accumulating gene expression..."
+            )
+            try:
+                for start_col in range(0, len(col_indices), chunk_size):
+                    chunk_cols = col_indices[start_col : start_col + chunk_size]
+                    sub_csc = matrix[:, chunk_cols].tocsc()
+                    sub_csc.sum_duplicates()
+                    indptr = sub_csc.indptr
+                    indices = sub_csc.indices
+                    data = sub_csc.data
+                    for j in range(len(chunk_cols)):
+                        s, e = indptr[j], indptr[j + 1]
+                        if s < e:
+                            rows = indices[s:e]
+                            vals = data[s:e].astype(np.int16, copy=False)
+                            self._accumulate_gene_pattern(
+                                rows,
+                                vals,
+                                flat_idx,
+                                has_duplicate_coords,
+                                exp_flat,
+                                total_count_flat,
+                                vote_count_flat,
+                            )
+                        pbar.update(1)
+            finally:
+                pbar.close()
+        else:
+            dense_x = np.asarray(matrix)
+            for col_idx in tqdm(col_indices, desc="Accumulating gene expression..."):
+                col = dense_x[:, col_idx].astype(np.int16, copy=False)
+                rows = np.nonzero(col)[0]
+                if rows.size:
+                    self._accumulate_gene_pattern(
+                        rows,
+                        col[rows],
+                        flat_idx,
+                        has_duplicate_coords,
+                        exp_flat,
+                        total_count_flat,
+                        vote_count_flat,
+                    )
 
-        # Return binary array and scaled total count
+        total_count = total_count_flat.reshape(exp_shape)
+        vote_count = vote_count_flat.reshape(exp_shape)
+        vote_mask = (vote_count > 0) & ((vote_count / len(gene_list)) >= vote_rate)
+        total_count *= vote_mask
+
         binary_arr = np.where(total_count != 0, 1, total_count)
         return binary_arr, total_count
 
